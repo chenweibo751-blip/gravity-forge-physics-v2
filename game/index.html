@@ -1,77 +1,92 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
-  <meta name="color-scheme" content="dark">
-  <title>Gravity Forge — A Physics Sandbox</title>
-  <meta name="description" content="Build a tower from seven materials, reach the golden line at 11.6 metres and hold it for three seconds. A vanilla JavaScript physics sandbox.">
-  <meta name="author" content="Gravity Forge">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23101622'/%3E%3Cpath d='M16 4 L27 16 L16 28 L5 16 Z' fill='%23f4c85e'/%3E%3Cpath d='M16 11 L21 16 L16 21 L11 16 Z' fill='%23101622'/%3E%3C/svg%3E">
-  <style>
-    :root {
-      --ink: #060a15;
-      --gold: #f4c85e;
-    }
-    * { box-sizing: border-box; }
-    html, body {
-      margin: 0;
-      padding: 0;
-      width: 100%;
-      height: 100%;
-      overflow: hidden;
-      background: var(--ink);
-      color: #efe9dc;
-      font-family: "Trebuchet MS", "Segoe UI", system-ui, sans-serif;
-      -webkit-user-select: none;
-      user-select: none;
-      overscroll-behavior: none;
-    }
-    #game {
-      display: block;
-      width: 100vw;
-      height: 100vh;
-      outline: none;
-      touch-action: none;
-      cursor: crosshair;
-    }
-    .noscript {
-      position: fixed;
-      inset: 0;
-      display: grid;
-      place-items: center;
-      padding: 40px;
-      text-align: center;
-      background: #0b0f19;
-      z-index: 10;
-    }
-    .noscript h1 {
-      font-family: Georgia, serif;
-      color: var(--gold);
-      letter-spacing: 2px;
-      margin: 0 0 12px;
-    }
-    .noscript p { max-width: 440px; line-height: 1.6; color: #cfc8bb; }
-  </style>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="author" content="Leo">
+<title>Gravity Forge — stack to the summit</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #101319; }
+  #stage { position: fixed; inset: 0; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: crosshair; }
+  .panel {
+    position: absolute; color: #e8e6df; font-family: "Avenir Next", "Segoe UI", system-ui, sans-serif;
+    user-select: none; -webkit-user-select: none; pointer-events: none;
+  }
+  #topbar {
+    top: 14px; left: 50%; transform: translateX(-50%);
+    display: flex; gap: 26px; align-items: baseline;
+    background: rgba(16, 19, 25, 0.62); border: 1px solid rgba(232, 230, 223, 0.16);
+    border-radius: 12px; padding: 9px 20px; backdrop-filter: blur(4px);
+  }
+  #topbar .stat b { font-size: 21px; font-weight: 650; letter-spacing: 0.4px; }
+  #topbar .stat span { font-size: 11px; letter-spacing: 2px; text-transform: uppercase; opacity: 0.62; margin-left: 6px; }
+  #topbar .stat.gold b { color: #f2c14e; }
+  #hint {
+    left: 16px; bottom: 14px; font-size: 12.5px; line-height: 1.7; opacity: 0.72;
+    background: rgba(16, 19, 25, 0.55); border-radius: 10px; padding: 8px 12px;
+  }
+  #tray {
+    left: 50%; bottom: 14px; transform: translateX(-50%);
+    display: flex; gap: 8px; pointer-events: auto;
+  }
+  #tray button {
+    width: 74px; padding: 8px 0 7px; border-radius: 10px; cursor: pointer;
+    border: 1px solid rgba(232, 230, 223, 0.22); background: rgba(28, 33, 44, 0.85);
+    color: #e8e6df; font-family: inherit; text-align: center;
+  }
+  #tray button .sw { display: block; height: 12px; border-radius: 3px; margin: 0 10px 5px; }
+  #tray button .nm { display: block; font-size: 11.5px; font-weight: 600; }
+  #tray button .ct { display: block; font-size: 10.5px; opacity: 0.65; margin-top: 2px; }
+  #tray button.sel { border-color: #f2c14e; box-shadow: 0 0 0 1px #f2c14e inset; }
+  #tray button:disabled { opacity: 0.35; cursor: default; }
+  #veil {
+    inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    text-align: center; background: rgba(10, 12, 17, 0.66); pointer-events: auto;
+  }
+  #veil h1 { margin: 0 0 10px; font-size: 52px; letter-spacing: 6px; font-weight: 750; color: #f5f2ea; }
+  #veil p { margin: 6px 0; font-size: 16px; line-height: 1.65; opacity: 0.85; max-width: 560px; }
+  #veil .big {
+    margin-top: 22px; padding: 13px 34px; font-size: 17px; font-weight: 700; letter-spacing: 1px;
+    border-radius: 12px; border: none; cursor: pointer; color: #191410; background: #f2c14e;
+    font-family: inherit;
+  }
+  #veil .big:hover { background: #ffd35e; }
+  #veil small { margin-top: 16px; font-size: 12px; opacity: 0.55; }
+  #toast {
+    top: 66px; left: 50%; transform: translateX(-50%);
+    font-size: 15px; font-weight: 600; color: #f2c14e; opacity: 0; transition: opacity 0.25s;
+    text-shadow: 0 1px 8px rgba(0,0,0,0.8);
+  }
+</style>
 </head>
 <body>
-  <canvas id="game" width="1280" height="800" aria-label="Gravity Forge — physics tower-building game"></canvas>
-
-  <noscript>
-    <div class="noscript">
-      <div>
-        <h1>GRAVITY FORGE</h1>
-        <p>This physics sandbox needs JavaScript enabled. Everything runs locally in your browser — no network, no dependencies.</p>
-      </div>
-    </div>
-  </noscript>
-
-  <script defer src="src/config.js"></script>
-  <script defer src="src/physics.js"></script>
-  <script defer src="src/world.js"></script>
-  <script defer src="src/render.js"></script>
-  <script defer src="src/input.js"></script>
-  <script defer src="src/shots.js"></script>
-  <script defer src="src/main.js"></script>
+<div id="stage">
+  <canvas id="cv"></canvas>
+  <div class="panel" id="topbar">
+    <div class="stat"><b id="hud-score">0</b><span>score</span></div>
+    <div class="stat"><b id="hud-height">0.0m</b><span>height</span></div>
+    <div class="stat"><b id="hud-budget">1200</b><span>budget</span></div>
+    <div class="stat"><b id="hud-blocks">0</b><span>blocks</span></div>
+    <div class="stat gold"><b id="hud-hold">—</b><span>hold</span></div>
+  </div>
+  <div class="panel" id="hint">click place · drag rotate · right-click remove<br>1–7 materials · R rotate · Space pause · C clear</div>
+  <div class="panel" id="tray"></div>
+  <div class="panel" id="toast"></div>
+  <div class="panel" id="veil">
+    <h1>GRAVITY FORGE</h1>
+    <p>Stack seven materials into a tower that reaches the golden summit line and holds it.</p>
+    <p>Heavy blocks sink. Balloons lift. Glass shatters. Bombs go off. Springs bounce.</p>
+    <button class="big" id="start-btn">START FORGING</button>
+    <small>mouse + keyboard · no sound files · runs offline</small>
+  </div>
+</div>
+<script src="./src/settings.js"></script>
+<script src="./src/engine.js"></script>
+<script src="./src/blocks.js"></script>
+<script src="./src/render.js"></script>
+<script src="./src/input.js"></script>
+<script src="./src/shots.js"></script>
+<script src="./src/main.js"></script>
 </body>
 </html>
