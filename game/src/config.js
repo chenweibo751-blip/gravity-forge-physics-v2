@@ -1,5 +1,7 @@
 /* Gravity Forge — shared configuration and material table.
-   Everything is a plain classic script so the game runs from file:// offline. */
+   Everything is a plain classic script so the game runs from file:// offline.
+   Tuned values: heavy metal anchors the base, glass shatters above 4.1 m/s,
+   TNT detonates above 4.3 m/s, balloons lift at 78 buoyancy. */
 (function () {
   'use strict';
   var GF = (window.GF = window.GF || {});

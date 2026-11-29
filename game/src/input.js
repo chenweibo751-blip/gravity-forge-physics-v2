@@ -1,4 +1,6 @@
-/* Gravity Forge — mouse, drag-to-rotate and keyboard input. */
+/* Gravity Forge — mouse, drag-to-rotate and keyboard input.
+   Pointer events for place/rotate/delete; keys 1-7 select, R rotates,
+   Space pauses, C clears. Blur auto-pauses mid-run. */
 (function () {
   'use strict';
   var GF = (window.GF = window.GF || {});

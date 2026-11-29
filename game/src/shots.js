@@ -1,5 +1,6 @@
 /* Gravity Forge — deterministic staging for ?shot=start|play|end screenshots,
-   plus the title-screen showcase tower. */
+   plus the title-screen showcase tower. Frozen physics, fixed numbers,
+   so every screenshot run looks the same. */
 (function () {
   'use strict';
   var GF = (window.GF = window.GF || {});
