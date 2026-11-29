@@ -1,1 +1,41 @@
-[{"name":"1-start.png","query":"?shot=start&seed=1"},{"name":"2-play.png","query":"?shot=play&seed=1"},{"name":"3-end.png","query":"?shot=end&seed=1"}]
+{
+  "game": "Gravity Forge",
+  "tagline": "Seven materials. One golden line. Three seconds to hold it.",
+  "generatedAt": "2026-11-29T05:49:00Z",
+  "viewport": {
+    "width": 1440,
+    "height": 900,
+    "devicePixelRatio": 1
+  },
+  "runtime": "Static HTML/CSS/JS. Runs offline from file:// with no external libraries or network requests.",
+  "engine": "Custom 2D SAT rigid-body physics (game/src/physics.js)",
+  "shots": [
+    {
+      "id": "start",
+      "file": "shots/start.jpg",
+      "url": "index.html?shot=start",
+      "state": "title",
+      "title": "Gravity Forge — Title Screen",
+      "description": "The title screen with the forge skyline, the golden 11.6 m goal line, a staged showcase tower, and the seven-material legend. Clicking anywhere begins a run.",
+      "staging": "GF.Shots.start() — 12.2 m exhibit tower plus TNT, bouncy and balloon props, physics frozen."
+    },
+    {
+      "id": "play",
+      "file": "shots/play.jpg",
+      "url": "index.html?shot=play",
+      "state": "playing",
+      "title": "Gravity Forge — Mid-Game Hold",
+      "description": "A live-play composition showing the HUD (score 468, height 11.82 m, budget 965), the hold meter at 1.72 / 3.00 s, a rotated glass placement ghost, and the seven-card material bar.",
+      "staging": "GF.Shots.play() — 11.82 m tower, goal hold set to 1.72 s, ghost glass block staged at 9.15 m / 11°, physics frozen."
+    },
+    {
+      "id": "end",
+      "file": "shots/end.jpg",
+      "url": "index.html?shot=end",
+      "state": "won",
+      "title": "Gravity Forge — Summit Forged",
+      "description": "The victory screen after holding the golden line for three seconds: confetti, a 12.25 m peak, score 990 including the +500 hold bonus, and a replay button.",
+      "staging": "GF.Shots.end() — 12.35 m capped tower, win overlay, 110 confetti particles, physics frozen."
+    }
+  ]
+}

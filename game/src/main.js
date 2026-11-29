@@ -1,271 +1,280 @@
-// Gravity Forge boot and the one loop: input is read every frame, the world advances
-// in fixed 1/60 s steps (several in a slow frame, none in a fast one), and the renderer
-// paints what is there. The game moves between five screens: title, play, paused,
-// won and lost. Sound is synthesized with the Web Audio API — no audio files.
-//
-// ?seed=N fixes the demo randomness. ?shot=start|play|end (with &seed=N) stages that
-// scene instead of running the loop, paints it twice and sets window.__shotReady.
+/* Gravity Forge — game state, fixed-step loop and screen orchestration. */
+(function () {
+  'use strict';
+  var GF = (window.GF = window.GF || {});
+  var C = GF.CONFIG;
 
-import { BEST_KEY, FIELD, STEP } from './config.js';
-import { createWorld, EVENT_BOUNCE, EVENT_BREAK, EVENT_DELETE, EVENT_EXPLODE, EVENT_LOSE, EVENT_PLACE, EVENT_WIN } from './world.js';
-import { ACTION_CLEAR, ACTION_CONFIRM, ACTION_PAUSE, createInput } from './input.js';
-import { createRenderer, SCREEN_LOST, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE, SCREEN_WON } from './render.js';
-import { stageShot } from './shots.js';
+  function snap(v, step) { return Math.round(v / step) * step; }
 
-/** The longest frame the loop catches up on; a longer stall (a hidden tab) is dropped, not replayed. */
-const MAX_FRAME = 0.25;
-
-const params = new URLSearchParams(window.location.search);
-const shot = params.get('shot');
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isInteger(seedParam) ? seedParam : Math.floor(Math.random() * 4294967296);
-
-/** Tiny seeded random (mulberry32) so the screenshot scenes are repeatable. */
-function createRandom(seedValue) {
-  let a = seedValue | 0;
-  return function random() {
-    a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-const canvas = document.getElementById('game');
-const status = document.getElementById('status');
-const world = createWorld(createRandom(seed));
-const renderer = createRenderer(canvas);
-
-/** ---- Sound: small Web Audio synth, created on the first user gesture. ---- */
-let audioContext = null;
-let soundOn = true;
-
-function ensureAudio() {
-  if (audioContext === null) {
-    try {
-      const Ctor = window.AudioContext || window.webkitAudioContext;
-      audioContext = new Ctor();
-    } catch {
-      audioContext = null;
-    }
-  }
-  if (audioContext !== null && audioContext.state === 'suspended') audioContext.resume();
-  return audioContext;
-}
-
-function tone(freq, duration, type, gain, slideTo) {
-  if (!soundOn) return;
-  const ctx = ensureAudio();
-  if (ctx === null) return;
-  const osc = ctx.createOscillator();
-  const amp = ctx.createGain();
-  osc.type = type;
-  osc.frequency.setValueAtTime(freq, ctx.currentTime);
-  if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), ctx.currentTime + duration);
-  amp.gain.setValueAtTime(gain, ctx.currentTime);
-  amp.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + duration);
-  osc.connect(amp);
-  amp.connect(ctx.destination);
-  osc.start();
-  osc.stop(ctx.currentTime + duration);
-}
-
-function noiseBurst(duration, gain, lowFreq) {
-  if (!soundOn) return;
-  const ctx = ensureAudio();
-  if (ctx === null) return;
-  const length = Math.max(1, Math.floor(ctx.sampleRate * duration));
-  const buffer = ctx.createBuffer(1, length, ctx.sampleRate);
-  const data = buffer.getChannelData(0);
-  for (let i = 0; i < length; i += 1) data[i] = (Math.random() * 2 - 1) * (1 - i / length);
-  const source = ctx.createBufferSource();
-  source.buffer = buffer;
-  const filter = ctx.createBiquadFilter();
-  filter.type = 'lowpass';
-  filter.frequency.value = lowFreq;
-  const amp = ctx.createGain();
-  amp.gain.setValueAtTime(gain, ctx.currentTime);
-  amp.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + duration);
-  source.connect(filter);
-  filter.connect(amp);
-  amp.connect(ctx.destination);
-  source.start();
-}
-
-function playEvents(events) {
-  if (events & EVENT_PLACE) tone(240, 0.09, 'triangle', 0.16, 180);
-  if (events & EVENT_DELETE) tone(320, 0.08, 'sine', 0.12, 200);
-  if (events & EVENT_BREAK) noiseBurst(0.16, 0.22, 900);
-  if (events & EVENT_BOUNCE) tone(520, 0.1, 'sine', 0.12, 760);
-  if (events & EVENT_EXPLODE) {
-    noiseBurst(0.5, 0.5, 320);
-    tone(90, 0.45, 'sine', 0.4, 36);
-  }
-  if (events & EVENT_WIN) {
-    [523, 659, 784, 1047].forEach((freq, i) => {
-      window.setTimeout(() => tone(freq, 0.22, 'triangle', 0.2), i * 130);
-    });
-  }
-  if (events & EVENT_LOSE) {
-    [330, 262, 196].forEach((freq, i) => {
-      window.setTimeout(() => tone(freq, 0.25, 'sawtooth', 0.1), i * 160);
-    });
-  }
-}
-
-function readBest() {
-  try {
-    return Number.parseInt(window.localStorage.getItem(BEST_KEY) ?? '0', 10) || 0;
-  } catch {
-    return 0;
-  }
-}
-
-function saveBest(value) {
-  try {
-    window.localStorage.setItem(BEST_KEY, String(value));
-  } catch {
-    // Storage can be off (private windows): the best score then lasts this visit only.
-  }
-}
-
-function runShot(name) {
-  const scene = stageShot(name, world);
-  let painted = 0;
-  function paint() {
-    renderer.draw(world.state, scene.screen, scene.best, {
-      mouseX: FIELD.width / 2,
-      mouseY: FIELD.groundY - 200,
-      mouseInField: false,
-      canPlace: true,
-      ghostAngle: 0,
-    });
-    painted += 1;
-    if (painted < 2) requestAnimationFrame(paint);
-    else window.__shotReady = true;
-  }
-  requestAnimationFrame(paint);
-}
-
-function runGame() {
-  const input = createInput(canvas, renderer.toLogical);
-  let screen = SCREEN_TITLE;
-  let best = readBest();
-  let accumulator = 0;
-  let last = performance.now();
-
-  function announce(message) {
-    status.textContent = message;
-  }
-
-  function startGame() {
-    ensureAudio();
-    world.reset();
-    accumulator = 0;
-    screen = SCREEN_PLAY;
-    announce('Playing. Build a tower to the golden line.');
-  }
-
-  function finishRound() {
-    if (world.state.score > best) {
-      best = world.state.score;
-      saveBest(best);
-    }
-  }
-
-  function handleActions() {
-    const actions = input.takeActions();
-    if (actions & ACTION_CONFIRM) {
-      if (screen === SCREEN_TITLE || screen === SCREEN_WON || screen === SCREEN_LOST) startGame();
-      else if (screen === SCREEN_PAUSED) {
-        screen = SCREEN_PLAY;
-        announce('Playing.');
-      }
-    }
-    if (actions & ACTION_PAUSE) {
-      if (screen === SCREEN_PLAY) {
-        screen = SCREEN_PAUSED;
-        announce('Paused.');
-      } else if (screen === SCREEN_PAUSED) {
-        screen = SCREEN_PLAY;
-        announce('Playing.');
-      }
-    }
-    if (actions & ACTION_CLEAR && screen === SCREEN_PLAY) {
-      world.reset();
-      announce('Cleared. Build again.');
-    }
-  }
-
-  function handlePointer() {
-    const events = input.takePointerEvents();
-    for (const event of events) {
-      if (event.type === 'place' && screen === SCREEN_PLAY) {
-        ensureAudio();
-        const body = world.placeBlock(world.state.selectedMaterial, event.x, event.y, event.angle);
-        if (body !== null) playEvents(EVENT_PLACE);
-      } else if (event.type === 'delete' && screen === SCREEN_PLAY) {
-        if (world.deleteBlockAt(event.x, event.y)) playEvents(EVENT_DELETE);
-      }
-    }
-  }
-
-  function step() {
-    const events = world.step(STEP, screen === SCREEN_TITLE);
-    playEvents(events);
-    if (events & (EVENT_WIN | EVENT_LOSE)) {
-      finishRound();
-      screen = (events & EVENT_WIN) ? SCREEN_WON : SCREEN_LOST;
-      announce(world.state.status === 'won'
-        ? `Tower complete! Score ${world.state.score}. Best ${best}.`
-        : `${world.state.statusMessage} Score ${world.state.score}. Best ${best}.`);
-    }
-  }
-
-  function frame(now) {
-    requestAnimationFrame(frame);
-    accumulator += Math.min((now - last) / 1000, MAX_FRAME);
-    last = now;
-    handleActions();
-    handlePointer();
-    world.state.selectedMaterial = input.selectedMaterial();
-    world.state.ghostAngle = input.ghostAngle();
-    if (screen === SCREEN_TITLE || screen === SCREEN_PLAY) {
-      while (accumulator >= STEP && (screen === SCREEN_TITLE || screen === SCREEN_PLAY)) {
-        step();
-        accumulator -= STEP;
-      }
-    } else {
-      accumulator = 0;
-    }
-    const pointer = input.pointer;
-    const ui = {
-      mouseX: pointer.x,
-      mouseY: pointer.y,
-      mouseInField: pointer.inField && screen === SCREEN_PLAY,
-      canPlace: world.canPlaceAt(world.state.selectedMaterial, pointer.x, pointer.y),
-      ghostAngle: input.ghostAngle(),
+  function Game() {
+    this.canvas = document.getElementById('game');
+    this.world = new GF.World();
+    this.renderer = new GF.Renderer(this.canvas);
+    this.state = 'title';
+    this.selected = 'wood';
+    this.rotation = 0;
+    this.budget = C.START_BUDGET;
+    this.score = 0;
+    this.peak = 0;
+    this.height = 0;
+    this.hold = 0;
+    this.blocksPlaced = 0;
+    this.bonus = 0;
+    this.aim = {
+      visible: false,
+      wx: 0,
+      wy: 2,
+      angle: 0,
+      w: C.BLOCK.w,
+      h: C.BLOCK.h
     };
-    renderer.draw(world.state, screen, best, ui);
+    this.placementValid = false;
+    this.canAfford = true;
+    this.mouse = { x: window.innerWidth / 2, y: window.innerHeight * 0.4 };
+    this.acc = 0;
+    this.last = performance.now();
+    this.freeze = false;
+    this.scriptedAim = false;
+    this.shot = '';
+    this.winTime = 0;
+
+    this.input = new GF.Input(this, this.canvas);
+    if (GF.Shots) GF.Shots.applyIfRequested(this);
+
+    var self = this;
+    window.addEventListener('resize', function () { self.renderer.resize(); });
+    this.frame = this.frame.bind(this);
+    requestAnimationFrame(this.frame);
   }
 
-  // The title screen's backdrop: a demo tower off to the left, clear of the panel,
-  // swaying gently under the same physics.
-  world.buildDemoTower(6, true, 180);
+  Game.prototype.resetProgress = function () {
+    this.budget = C.START_BUDGET;
+    this.score = 0;
+    this.peak = 0;
+    this.height = 0;
+    this.hold = 0;
+    this.blocksPlaced = 0;
+    this.bonus = 0;
+    this.rotation = 0;
+    this.selected = 'wood';
+    this.acc = 0;
+    this.aim.visible = false;
+  };
 
-  document.addEventListener('visibilitychange', () => {
-    if (document.hidden && screen === SCREEN_PLAY) {
-      screen = SCREEN_PAUSED;
-      announce('Paused.');
+  Game.prototype.startRun = function () {
+    this.state = 'playing';
+    this.freeze = false;
+    this.scriptedAim = false;
+    this.world.reset();
+    this.resetProgress();
+    this.last = performance.now();
+    this.updateAim();
+  };
+
+  Game.prototype.restart = function () {
+    this.startRun();
+  };
+
+  Game.prototype.togglePause = function () {
+    if (this.state === 'playing') {
+      this.state = 'paused';
+    } else if (this.state === 'paused') {
+      this.state = 'playing';
+      this.last = performance.now();
+      this.acc = 0;
     }
-  });
-  window.addEventListener('keydown', (event) => {
-    if (event.code === 'KeyM') soundOn = !soundOn;
-  });
+  };
 
-  announce('Gravity Forge. Click or press Space to start building.');
-  requestAnimationFrame(frame);
-}
+  Game.prototype.selectMaterial = function (key) {
+    if (!C.MATERIALS[key]) return;
+    this.selected = key;
+    this.updateAim();
+  };
 
-if (shot) runShot(shot);
-else runGame();
+  Game.prototype.clearBuild = function () {
+    if (this.state !== 'playing') return;
+    this.world.clear();
+    this.world.burstDust(0, 0.4, 20, '#d8c8ac');
+    this.budget = C.START_BUDGET;
+    this.score = 0;
+    this.peak = 0;
+    this.height = 0;
+    this.hold = 0;
+    this.blocksPlaced = 0;
+    this.bonus = 0;
+    this.acc = 0;
+    this.updateAim();
+  };
+
+  Game.prototype.updateAim = function () {
+    if (this.scriptedAim) return;
+    this.mouse = this.input ? this.input.mouse : this.mouse;
+    var w = this.renderer.screenToWorld(this.mouse.x, this.mouse.y);
+    var wx = snap(w.x, 0.05);
+    var wy = snap(w.y, 0.05);
+    wx = GF.Physics.clamp(wx, -C.WORLD.placeHalfWidth, C.WORLD.placeHalfWidth);
+    wy = GF.Physics.clamp(wy, 0.22, 18);
+    this.aim.wx = wx;
+    this.aim.wy = wy;
+    this.aim.angle = this.rotation;
+    this.aim.w = C.BLOCK.w;
+    this.aim.h = C.BLOCK.h;
+
+    var hits = this.renderer.hits.materials || [];
+    var barTop = hits.length ? hits[0].y - 12 : this.renderer.H;
+    var overUI = this.mouse.y < 88 || this.mouse.y > barTop;
+    for (var i = 0; i < hits.length; i++) {
+      var h = hits[i];
+      if (this.mouse.x >= h.x && this.mouse.x <= h.x + h.w && this.mouse.y >= h.y && this.mouse.y <= h.y + h.h) overUI = true;
+    }
+
+    this.aim.visible = this.state === 'playing' && !overUI;
+    this.placementValid = this.world.canPlace(this.selected, wx, wy, this.rotation);
+    this.canAfford = this.budget >= C.MATERIALS[this.selected].cost;
+  };
+
+  Game.prototype.tryPlace = function () {
+    if (this.state !== 'playing' || this.freeze) return;
+    var key = this.selected;
+    var mat = C.MATERIALS[key];
+    if (!mat || mat.cost > this.budget) return;
+    if (!this.aim.visible) return;
+    var x = this.aim.wx;
+    var y = this.aim.wy;
+    if (!this.world.canPlace(key, x, y, this.rotation)) {
+      this.world.shake = Math.max(this.world.shake, 1.6);
+      return;
+    }
+    var body = this.world.place(key, x, y, this.rotation);
+    if (!body) return;
+    this.budget -= mat.cost;
+    this.blocksPlaced++;
+    this.updateAim();
+  };
+
+  Game.prototype.deleteBlockAt = function (sx, sy) {
+    if (this.state !== 'playing' || this.freeze) return;
+    var w = this.renderer.screenToWorld(sx, sy);
+    var body = this.world.bodyAt(w.x, w.y);
+    if (!body) return;
+    var refund = Math.floor((body.cost || 0) * C.DELETE_REFUND);
+    this.budget = Math.min(C.START_BUDGET, this.budget + refund);
+    this.world.wakeNear(body.pos.x, body.pos.y, 2.6);
+    this.world.burstDust(body.pos.x, body.pos.y, 8, '#cdbfa9');
+    this.world.removeBody(body);
+    this.hold = 0;
+    this.updateAim();
+  };
+
+  Game.prototype.spawnConfetti = function () {
+    var colors = ['#f4c85e', '#ffe9a8', '#fff6da', '#8ef0c6', '#ff9bb4', '#9edfff'];
+    for (var i = 0; i < 110; i++) {
+      this.world.particles.push({
+        type: 'confetti',
+        x: (Math.random() - 0.5) * 14,
+        y: 11.5 + Math.random() * 5,
+        vx: (Math.random() - 0.5) * 4,
+        vy: Math.random() * 1.5,
+        size: 0.05 + Math.random() * 0.08,
+        color: colors[(Math.random() * colors.length) | 0],
+        life: 3 + Math.random() * 3,
+        maxLife: 6,
+        gravity: 2.4,
+        rot: Math.random() * 6.28,
+        vr: (Math.random() - 0.5) * 10
+      });
+    }
+  };
+
+  Game.prototype.win = function () {
+    if (this.state !== 'playing') return;
+    this.state = 'won';
+    this.hold = C.HOLD_TIME;
+    this.bonus = C.WIN_BONUS;
+    this.score += C.WIN_BONUS;
+    this.winTime = 0;
+    this.world.shake = Math.max(this.world.shake, 7);
+    this.world.flash = Math.max(this.world.flash, 0.45);
+    this.spawnConfetti();
+  };
+
+  Game.prototype.lose = function () {
+    if (this.state !== 'playing') return;
+    this.state = 'lost';
+    this.world.shake = Math.max(this.world.shake, 6);
+  };
+
+  Game.prototype.simulate = function (dt) {
+    this.world.update(dt);
+    var m = this.world.metrics();
+    this.height = m.top;
+    if (m.structuralTop > this.peak) {
+      this.score += Math.round((m.structuralTop - this.peak) * C.SCORE_PER_METER);
+      this.peak = m.structuralTop;
+    }
+    if (m.atGoal) {
+      this.hold += dt;
+      if (this.hold >= C.HOLD_TIME) this.win();
+    } else {
+      this.hold = 0;
+    }
+    if (this.state === 'playing' && this.world.collapsed) this.lose();
+  };
+
+  Game.prototype.simulateEffects = function (dt) {
+    var list = this.world.particles;
+    for (var i = list.length - 1; i >= 0; i--) {
+      var p = list[i];
+      p.life -= dt;
+      if (p.life <= 0) {
+        list.splice(i, 1);
+        continue;
+      }
+      p.vy -= (p.gravity || 0) * dt;
+      p.vx *= 1 - 0.7 * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.rot += p.vr * dt;
+    }
+  };
+
+  Game.prototype.update = function (dt) {
+    this.updateAim();
+    if (this.state === 'playing' && !this.freeze) {
+      this.acc += dt;
+      var fixed = C.PHYSICS.fixedDt;
+      var steps = 0;
+      while (this.acc >= fixed && steps < C.PHYSICS.maxStepsPerFrame) {
+        this.simulate(fixed);
+        this.acc -= fixed;
+        steps++;
+        if (this.state !== 'playing') break;
+      }
+      if (steps >= C.PHYSICS.maxStepsPerFrame) this.acc = 0;
+    } else if (this.state === 'won' || this.state === 'lost') {
+      this.simulateEffects(dt);
+    }
+    if (this.state === 'won') this.winTime += dt;
+  };
+
+  Game.prototype.frame = function (now) {
+    var dt = (now - this.last) / 1000;
+    if (!isFinite(dt) || dt < 0) dt = 0;
+    dt = Math.min(dt, 0.05);
+    this.last = now;
+    this.update(dt);
+    this.renderer.render(this, dt);
+    requestAnimationFrame(this.frame);
+  };
+
+  function boot() {
+    if (window.gravityForge) return;
+    window.gravityForge = new Game();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot);
+  } else {
+    boot();
+  }
+})();

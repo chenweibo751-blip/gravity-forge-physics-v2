@@ -1,159 +1,166 @@
-// Gravity Forge input: keyboard and pointer. Held keys select materials and rotate the
-// ghost; one-shot presses (start, pause, clear) are queued as bit flags and taken once
-// by the loop, so a press between two frames is never lost and never counted twice.
-// Pointer: move aims the ghost, press-and-drag rotates it around the anchor point,
-// release places the block, right-click deletes, and clicking a toolbar slot picks it.
+/* Gravity Forge — mouse, drag-to-rotate and keyboard input. */
+(function () {
+  'use strict';
+  var GF = (window.GF = window.GF || {});
+  var C = GF.CONFIG;
 
-import { FIELD, MATERIAL_ORDER } from './config.js';
+  function Input(game, canvas) {
+    this.game = game;
+    this.canvas = canvas;
+    this.mouse = { x: (window.innerWidth || 1280) / 2, y: (window.innerHeight || 800) * 0.4 };
+    this.down = false;
+    this.downX = 0;
+    this.downY = 0;
+    this.startAngle = 0;
+    this.dragging = false;
+    this.suppressPlace = false;
+    this.ignoreUp = false;
 
-export const ACTION_CONFIRM = 1;
-export const ACTION_PAUSE = 2;
-export const ACTION_CLEAR = 4;
-
-const CONFIRM = new Set(['Space', 'Enter']);
-const PAUSE = new Set(['KeyP', 'Escape']);
-const CLEAR = new Set(['KeyC']);
-const ROTATE = new Set(['KeyR']);
-
-/** Toolbar slot rectangles, in logical coordinates — mirrors the renderer's layout. */
-const SLOT = { width: 96, height: 56, gap: 10 };
-
-export function createInput(canvas, toLogical) {
-  let actions = 0;
-  const pointer = {
-    x: FIELD.width / 2,
-    y: FIELD.groundY - 120,
-    inField: false,
-    down: false,
-    dragDistance: 0,
-    anchorX: 0,
-    anchorY: 0,
-  };
-  let ghostAngle = 0;
-  let selectedIndex = 0;
-  const queued = [];
-
-  function logicalFromEvent(event) {
-    return toLogical(event.clientX, event.clientY);
+    var self = this;
+    canvas.addEventListener('pointerdown', function (e) { self.onDown(e); });
+    window.addEventListener('pointermove', function (e) { self.onMove(e); });
+    window.addEventListener('pointerup', function (e) { self.onUp(e); });
+    canvas.addEventListener('contextmenu', function (e) { e.preventDefault(); });
+    canvas.addEventListener('wheel', function (e) { self.onWheel(e); }, { passive: false });
+    window.addEventListener('keydown', function (e) { self.onKey(e); });
+    window.addEventListener('blur', function () {
+      self.down = false;
+      if (game.state === 'playing') game.togglePause();
+    });
   }
 
-  function toolbarIndexAt(x, y) {
-    const totalWidth = MATERIAL_ORDER.length * SLOT.width + (MATERIAL_ORDER.length - 1) * SLOT.gap;
-    const startX = (FIELD.width - totalWidth) / 2;
-    const top = FIELD.toolbarY + 10;
-    if (y < top || y > top + SLOT.height) return -1;
-    for (let i = 0; i < MATERIAL_ORDER.length; i += 1) {
-      const slotX = startX + i * (SLOT.width + SLOT.gap);
-      if (x >= slotX && x <= slotX + SLOT.width) return i;
-    }
-    return -1;
-  }
-
-  window.addEventListener('keydown', (event) => {
-    if (CONFIRM.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_CONFIRM;
-    } else if (PAUSE.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_PAUSE;
-    } else if (CLEAR.has(event.code)) {
-      if (!event.repeat) actions |= ACTION_CLEAR;
-    } else if (ROTATE.has(event.code)) {
-      if (!event.repeat) ghostAngle += Math.PI / 4;
-    } else if (event.code.startsWith('Digit')) {
-      const digit = Number(event.code.slice(5));
-      if (digit >= 1 && digit <= MATERIAL_ORDER.length) selectedIndex = digit - 1;
-    } else {
-      return;
-    }
-    event.preventDefault();
-  });
-  window.addEventListener('blur', () => {
-    pointer.down = false;
-  });
-
-  canvas.addEventListener('pointermove', (event) => {
-    const pos = logicalFromEvent(event);
-    pointer.x = pos.x;
-    pointer.y = pos.y;
-    pointer.inField = pos.y < FIELD.toolbarY && pos.x >= 0 && pos.x <= FIELD.width && pos.y >= 0;
-    if (pointer.down) {
-      const dx = pos.x - pointer.anchorX;
-      const dy = pos.y - pointer.anchorY;
-      pointer.dragDistance = Math.hypot(dx, dy);
-      // Dragging in a circle around the anchor rotates the ghost to the drag direction.
-      if (pointer.dragDistance > 14) ghostAngle = Math.atan2(dy, dx) + Math.PI / 2;
-    }
-  });
-
-  canvas.addEventListener('pointerdown', (event) => {
-    const pos = logicalFromEvent(event);
-    pointer.x = pos.x;
-    pointer.y = pos.y;
-    if (event.button === 2) {
-      queued.push({ type: 'delete', x: pos.x, y: pos.y });
-      return;
-    }
-    if (event.button !== 0) return;
-    const slot = toolbarIndexAt(pos.x, pos.y);
-    if (slot >= 0) {
-      selectedIndex = slot;
-      return;
-    }
-    if (pos.y >= FIELD.toolbarY) return;
-    pointer.down = true;
-    pointer.dragDistance = 0;
-    pointer.anchorX = pos.x;
-    pointer.anchorY = pos.y;
-    queued.push({ type: 'anchor', x: pos.x, y: pos.y });
-  });
-
-  canvas.addEventListener('pointerup', (event) => {
-    if (event.button !== 0 || !pointer.down) return;
-    pointer.down = false;
-    const pos = logicalFromEvent(event);
-    if (pos.y >= FIELD.toolbarY) return;
-    queued.push({ type: 'place', x: pointer.anchorX, y: pointer.anchorY, angle: ghostAngle });
-  });
-
-  canvas.addEventListener('pointerleave', () => {
-    pointer.inField = false;
-  });
-
-  canvas.addEventListener('wheel', (event) => {
-    event.preventDefault();
-    ghostAngle += (event.deltaY > 0 ? 1 : -1) * Math.PI / 12;
-  }, { passive: false });
-
-  canvas.addEventListener('contextmenu', (event) => {
-    event.preventDefault();
-  });
-
-  return {
-    /** The ghost preview's aim, in logical coordinates. */
-    pointer,
-    /** Current ghost rotation in radians. */
-    ghostAngle() {
-      return ghostAngle;
-    },
-    /** The selected material's key. */
-    selectedMaterial() {
-      return MATERIAL_ORDER[selectedIndex];
-    },
-    /** Pick a material by index (0-based). */
-    selectMaterial(index) {
-      if (index >= 0 && index < MATERIAL_ORDER.length) selectedIndex = index;
-    },
-    /** The one-shot presses since the last call, as ACTION_* flags. */
-    takeActions() {
-      const taken = actions;
-      actions = 0;
-      return taken;
-    },
-    /** Pointer events queued since the last call: anchor, place, delete. */
-    takePointerEvents() {
-      if (queued.length === 0) return queued;
-      const taken = queued.slice();
-      queued.length = 0;
-      return taken;
-    },
+  Input.prototype.pos = function (e) {
+    var rect = this.canvas.getBoundingClientRect();
+    return { x: e.clientX - rect.left, y: e.clientY - rect.top };
   };
-}
+
+  Input.prototype.hitMaterial = function (p) {
+    var hits = this.game.renderer.hits.materials || [];
+    for (var i = 0; i < hits.length; i++) {
+      var h = hits[i];
+      if (p.x >= h.x && p.x <= h.x + h.w && p.y >= h.y && p.y <= h.y + h.h) return h;
+    }
+    return null;
+  };
+
+  Input.prototype.inRect = function (p, r) {
+    return !!r && p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h;
+  };
+
+  Input.prototype.onDown = function (e) {
+    var p = this.pos(e);
+    this.mouse = p;
+
+    if (e.button === 2) {
+      e.preventDefault();
+      if (this.game.state === 'playing') this.game.deleteBlockAt(p.x, p.y);
+      return;
+    }
+    if (e.button !== 0) return;
+
+    if (this.game.state === 'title') {
+      this.game.startRun();
+      this.ignoreUp = true;
+      return;
+    }
+    if (this.game.state === 'paused') {
+      if (this.inRect(p, this.game.renderer.hits.resume)) this.game.togglePause();
+      else if (this.inRect(p, this.game.renderer.hits.restart)) this.game.restart();
+      return;
+    }
+    if (this.game.state === 'won' || this.game.state === 'lost') {
+      if (this.inRect(p, this.game.renderer.hits.restart)) this.game.restart();
+      return;
+    }
+
+    var hit = this.hitMaterial(p);
+    if (hit) {
+      this.game.selectMaterial(hit.key);
+      this.suppressPlace = true;
+      return;
+    }
+
+    this.down = true;
+    this.downX = p.x;
+    this.downY = p.y;
+    this.startAngle = this.game.rotation;
+    this.dragging = false;
+    this.suppressPlace = false;
+  };
+
+  Input.prototype.onMove = function (e) {
+    var p = this.pos(e);
+    this.mouse = p;
+    if (!this.down || this.game.state !== 'playing') return;
+    var dx = p.x - this.downX;
+    if (!this.dragging && Math.abs(dx) > 4) this.dragging = true;
+    if (this.dragging) {
+      this.game.rotation = this.startAngle + dx * 0.0058;
+    }
+  };
+
+  Input.prototype.onUp = function (e) {
+    if (e.button !== 0) return;
+    if (!this.down) {
+      this.ignoreUp = false;
+      return;
+    }
+    this.down = false;
+    if (this.ignoreUp) {
+      this.ignoreUp = false;
+      return;
+    }
+    if (this.game.state !== 'playing') return;
+    if (this.suppressPlace) {
+      this.suppressPlace = false;
+      return;
+    }
+    this.game.tryPlace();
+  };
+
+  Input.prototype.onWheel = function (e) {
+    if (this.game.state !== 'playing') return;
+    if (this.game.scriptedAim) return;
+    e.preventDefault();
+    var dir = e.deltaY > 0 ? 1 : -1;
+    this.game.rotation += dir * (Math.PI / 36);
+  };
+
+  Input.prototype.onKey = function (e) {
+    var game = this.game;
+    var k = e.key;
+    var lower = k.toLowerCase();
+
+    if (k === ' ' || k === 'Spacebar') {
+      e.preventDefault();
+      if (game.state === 'playing' || game.state === 'paused') game.togglePause();
+      return;
+    }
+    if (lower === 'escape' || lower === 'p') {
+      if (game.state === 'playing' || game.state === 'paused') game.togglePause();
+      return;
+    }
+    if (lower === 'enter') {
+      if (game.state === 'title') game.startRun();
+      else if (game.state === 'won' || game.state === 'lost') game.restart();
+      return;
+    }
+    if (game.state !== 'playing') return;
+
+    if (lower >= '1' && lower <= '7') {
+      var key = C.MATERIAL_ORDER[parseInt(lower, 10) - 1];
+      if (key) game.selectMaterial(key);
+      return;
+    }
+    if (lower === 'r') {
+      game.rotation += (e.shiftKey ? -1 : 1) * (Math.PI / 12);
+      return;
+    }
+    if (lower === 'c') {
+      game.clearBuild();
+      return;
+    }
+  };
+
+  GF.Input = Input;
+})();

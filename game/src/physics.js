@@ -1,457 +1,427 @@
-// Gravity Forge physics: rigid rectangles with rotation, gravity, stacking and sleep.
-// Every body is a rotated rectangle; collisions are found with the separating axis
-// theorem (SAT) on the two rectangles' edge normals, then resolved with impulses
-// (normal + friction + angular) and positional correction. The solver runs several
-// passes per step so towers settle instead of jittering. Nothing here knows about
-// the game rules — it only moves bodies and reports hard impacts.
+/* Gravity Forge — custom 2D rigid-body engine.
+   Convex polygons (rotated boxes) + SAT + impulse contact resolution with friction,
+   positional correction, sleeping, buoyancy and impact telemetry. No dependencies. */
+(function () {
+  'use strict';
+  var GF = (window.GF = window.GF || {});
+  var EPS = 1e-9;
 
-import { FIELD, GRAVITY, SUBSTEPS } from './config.js';
+  function clamp(v, lo, hi) { return v < lo ? lo : v > hi ? hi : v; }
+  function len(x, y) { return Math.sqrt(x * x + y * y); }
 
-let nextBodyId = 1;
+  var idCounter = 1;
 
-/**
- * Contact skin: faces this close (or overlapping) count as touching. Without it, two
- * blocks placed exactly face-to-face fall in perfect lockstep, their overlap stays
- * exactly zero, SAT reports no contact, and no impulse ever stops them — a tower
- * then sinks instead of standing. The skin only lets the velocity impulse run; the
- * positional correction still needs real penetration past the slop.
- */
-const CONTACT_SKIN = 1;
+  function Body(opts) {
+    var w = opts.w;
+    var h = opts.h;
+    var isStatic = !!opts.static;
+    var density = opts.density == null ? 1 : opts.density;
+    var mass = isStatic ? 0 : density * w * h;
+    var inertia = isStatic ? 0 : (mass * (w * w + h * h)) / 12;
 
-/** Make a body from a material definition. x, y is the centre; angle is radians. */
-export function createBody(material, x, y, angle) {
-  const area = material.width * material.height;
-  const mass = Math.abs(material.density) * area / 1000;
-  const body = {
-    id: nextBodyId,
-    material,
-    x, y, angle,
-    vx: 0, vy: 0, angularVel: 0,
-    width: material.width, height: material.height,
-    mass,
-    invMass: mass > 0 ? 1 / mass : 0,
-    // Moment of inertia of a solid rectangle about its centre.
-    inertia: mass * (material.width * material.width + material.height * material.height) / 12,
-    invInertia: 0,
-    sleeping: false,
-    sleepTimer: 0,
-    dead: false,
-  };
-  body.invInertia = body.inertia > 0 ? 1 / body.inertia : 0;
-  nextBodyId += 1;
-  return body;
-}
-
-/** The four corners of a body, clockwise from top-left, in world space. */
-export function bodyCorners(body) {
-  const cos = Math.cos(body.angle);
-  const sin = Math.sin(body.angle);
-  const hw = body.width / 2;
-  const hh = body.height / 2;
-  const local = [[-hw, -hh], [hw, -hh], [hw, hh], [-hw, hh]];
-  const corners = [];
-  for (let i = 0; i < 4; i += 1) {
-    const lx = local[i][0];
-    const ly = local[i][1];
-    corners.push([body.x + lx * cos - ly * sin, body.y + lx * sin + ly * cos]);
+    this.id = idCounter++;
+    this.pos = { x: opts.x, y: opts.y };
+    this.vel = { x: 0, y: 0 };
+    this.angle = opts.angle || 0;
+    this.angVel = 0;
+    this.w = w;
+    this.h = h;
+    this.static = isStatic;
+    this.mass = mass;
+    this.invMass = isStatic ? 0 : 1 / mass;
+    this.inertia = inertia;
+    this.invInertia = isStatic ? 0 : 1 / inertia;
+    this.restitution = opts.restitution == null ? 0.05 : opts.restitution;
+    this.friction = opts.friction == null ? 0.65 : opts.friction;
+    this.linearDamping = opts.linearDamping == null ? 0.12 : opts.linearDamping;
+    this.angularDamping = opts.angularDamping == null ? 0.5 : opts.angularDamping;
+    this.buoyancy = opts.buoyancy || 0;
+    this.maxRise = opts.maxRise || 0;
+    this.material = opts.material || 'wood';
+    this.player = !!opts.player;
+    this.cost = opts.cost || 0;
+    this.sleeping = false;
+    this.sleepTimer = 0;
+    this.impactSpeed = 0;
+    this.alive = true;
+    this.bornAt = opts.bornAt || 0;
   }
-  return corners;
-}
 
-/** The body's two edge normals (unit axes) for SAT. */
-function bodyAxes(body) {
-  const cos = Math.cos(body.angle);
-  const sin = Math.sin(body.angle);
-  return [[cos, sin], [-sin, cos]];
-}
-
-function project(corners, ax, ay) {
-  let min = Infinity;
-  let max = -Infinity;
-  for (let i = 0; i < corners.length; i += 1) {
-    const d = corners[i][0] * ax + corners[i][1] * ay;
-    if (d < min) min = d;
-    if (d > max) max = d;
-  }
-  return [min, max];
-}
-
-function pointInRect(px, py, corners) {
-  // A point is inside a convex quad when it is on the inner side of every edge.
-  for (let i = 0; i < 4; i += 1) {
-    const a = corners[i];
-    const b = corners[(i + 1) % 4];
-    const edgeX = b[0] - a[0];
-    const edgeY = b[1] - a[1];
-    const cross = edgeX * (py - a[1]) - edgeY * (px - a[0]);
-    if (cross < 0) return false;
-  }
-  return true;
-}
-
-/**
- * SAT test between two bodies. Returns null when separated, otherwise the collision
- * manifold: the push-out normal (pointing from a to b), the penetration depth, and a
- * contact point (the average of the vertices of each body found inside the other, or
- * the midpoint of the centres when none is inside).
- */
-export function satCollide(a, b) {
-  const cornersA = bodyCorners(a);
-  const cornersB = bodyCorners(b);
-  const axes = bodyAxes(a).concat(bodyAxes(b));
-  let minOverlap = Infinity;
-  let bestAxis = null;
-  for (let i = 0; i < axes.length; i += 1) {
-    const ax = axes[i][0];
-    const ay = axes[i][1];
-    const [minA, maxA] = project(cornersA, ax, ay);
-    const [minB, maxB] = project(cornersB, ax, ay);
-    const overlap = Math.min(maxA, maxB) - Math.max(minA, minB);
-    if (overlap <= -CONTACT_SKIN) return null;
-    if (overlap < minOverlap) {
-      minOverlap = overlap;
-      bestAxis = [ax, ay];
-    }
-  }
-  // Face the normal from a toward b.
-  let nx = bestAxis[0];
-  let ny = bestAxis[1];
-  if ((b.x - a.x) * nx + (b.y - a.y) * ny < 0) {
-    nx = -nx;
-    ny = -ny;
-  }
-  // Contact point: average the vertices found inside the other body.
-  let px = 0;
-  let py = 0;
-  let count = 0;
-  for (let i = 0; i < 4; i += 1) {
-    if (pointInRect(cornersA[i][0], cornersA[i][1], cornersB)) {
-      px += cornersA[i][0];
-      py += cornersA[i][1];
-      count += 1;
-    }
-    if (pointInRect(cornersB[i][0], cornersB[i][1], cornersA)) {
-      px += cornersB[i][0];
-      py += cornersB[i][1];
-      count += 1;
-    }
-  }
-  if (count === 0) {
-    px = (a.x + b.x) / 2;
-    py = (a.y + b.y) / 2;
-  } else {
-    px /= count;
-    py /= count;
-  }
-  return { nx, ny, depth: minOverlap, px, py };
-}
-
-/**
- * Collision between a body and an axis-aligned static rectangle (the ground slab, the
- * side walls, the ceiling). Returns a manifold in the same shape as satCollide, with
- * the normal pointing from the static rect into the body.
- */
-export function collideStatic(body, rect) {
-  const corners = bodyCorners(body);
-  const axes = bodyAxes(body).concat([[1, 0], [0, 1]]);
-  let minOverlap = Infinity;
-  let bestAxis = null;
-  for (let i = 0; i < axes.length; i += 1) {
-    const ax = axes[i][0];
-    const ay = axes[i][1];
-    const [minB, maxB] = project(corners, ax, ay);
-    const rectCorners = [
-      [rect.x, rect.y],
-      [rect.x + rect.width, rect.y],
-      [rect.x + rect.width, rect.y + rect.height],
-      [rect.x, rect.y + rect.height],
+  function corners(body) {
+    var c = Math.cos(body.angle);
+    var s = Math.sin(body.angle);
+    var hw = body.w / 2;
+    var hh = body.h / 2;
+    var px = body.pos.x;
+    var py = body.pos.y;
+    return [
+      { x: px + c * -hw - s * -hh, y: py + s * -hw + c * -hh },
+      { x: px + c * hw - s * -hh, y: py + s * hw + c * -hh },
+      { x: px + c * hw - s * hh, y: py + s * hw + c * hh },
+      { x: px + c * -hw - s * hh, y: py + s * -hw + c * hh }
     ];
-    const [minR, maxR] = project(rectCorners, ax, ay);
-    const overlap = Math.min(maxB, maxR) - Math.max(minB, minR);
-    if (overlap <= -CONTACT_SKIN) return null;
-    if (overlap < minOverlap) {
-      minOverlap = overlap;
-      bestAxis = [ax, ay];
+  }
+
+  function aabb(body) {
+    var pts = corners(body);
+    var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (var i = 0; i < 4; i++) {
+      var p = pts[i];
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.y > maxY) maxY = p.y;
     }
+    return { minX: minX, minY: minY, maxX: maxX, maxY: maxY };
   }
-  let nx = bestAxis[0];
-  let ny = bestAxis[1];
-  const cx = rect.x + rect.width / 2;
-  const cy = rect.y + rect.height / 2;
-  if ((body.x - cx) * nx + (body.y - cy) * ny < 0) {
-    nx = -nx;
-    ny = -ny;
-  }
-  // Contact: the average of the corners at (or within a hair of) the deepest depth
-  // INTO the static rect — the smallest projection onto the normal, which points
-  // from the rect into the body. A flat block on flat ground averages both bottom
-  // corners, so the push has no torque arm and the block does not rock.
-  // (Taking the largest projection instead would put the contact at the block's
-  // far side and tip every tilted block over.)
-  let deepest = Infinity;
-  for (let i = 0; i < 4; i += 1) {
-    const d = corners[i][0] * nx + corners[i][1] * ny;
-    if (d < deepest) deepest = d;
-  }
-  let px = 0;
-  let py = 0;
-  let count = 0;
-  for (let i = 0; i < 4; i += 1) {
-    const d = corners[i][0] * nx + corners[i][1] * ny;
-    if (d <= deepest + 1.5) {
-      px += corners[i][0];
-      py += corners[i][1];
-      count += 1;
+
+  function project(pts, nx, ny) {
+    var min = Infinity;
+    var max = -Infinity;
+    for (var i = 0; i < pts.length; i++) {
+      var p = pts[i];
+      var d = p.x * nx + p.y * ny;
+      if (d < min) min = d;
+      if (d > max) max = d;
     }
-  }
-  px /= count;
-  py /= count;
-  return { nx, ny, depth: minOverlap, px, py };
-}
-
-/** The static colliders: ground slab, left wall, right wall, ceiling. */
-export function staticColliders() {
-  return [
-    { x: -40, y: FIELD.groundY, width: FIELD.width + 80, height: 120 }, // ground
-    { x: -40, y: -120, width: 40, height: FIELD.groundY + 120 }, // left wall
-    { x: FIELD.width, y: -120, width: 40, height: FIELD.groundY + 120 }, // right wall
-    { x: -40, y: -160, width: FIELD.width + 80, height: 40 }, // ceiling
-  ];
-}
-
-function applyImpulse(body, jx, jy, px, py) {
-  if (body.sleeping || body.invMass === 0) return;
-  body.vx += jx * body.invMass;
-  body.vy += jy * body.invMass;
-  const rx = px - body.x;
-  const ry = py - body.y;
-  body.angularVel += body.invInertia * (rx * jy - ry * jx);
-}
-
-/** A sleeping body counts as infinitely heavy in the solver until it is woken. */
-function effInvMass(body) {
-  return body.sleeping ? 0 : body.invMass;
-}
-
-function effInvInertia(body) {
-  return body.sleeping ? 0 : body.invInertia;
-}
-
-/** Restitution only counts for a real hit; resting contacts get none, so stacks stay still. */
-const RESTITUTION_SLOP = 60;
-
-function velocityAt(body, px, py) {
-  const rx = px - body.x;
-  const ry = py - body.y;
-  return [body.vx - body.angularVel * ry, body.vy + body.angularVel * rx];
-}
-
-/**
- * Resolve one manifold between two dynamic bodies. Returns the closing speed along
- * the normal before resolution, so the caller can judge how hard the hit was.
- */
-export function resolvePair(a, b, manifold, iterations) {
-  const { nx, ny, px, py } = manifold;
-  const [avx, avy] = velocityAt(a, px, py);
-  const [bvx, bvy] = velocityAt(b, px, py);
-  const rvx = bvx - avx;
-  const rvy = bvy - avy;
-  const closing = rvx * nx + rvy * ny;
-  const restitution = closing < -RESTITUTION_SLOP ? Math.min(a.material.restitution, b.material.restitution) : 0;
-  const friction = Math.sqrt(a.material.friction * b.material.friction);
-  const invMassA = effInvMass(a);
-  const invMassB = effInvMass(b);
-  const invInertiaA = effInvInertia(a);
-  const invInertiaB = effInvInertia(b);
-  const invMassSum = invMassA + invMassB;
-
-  // Positional correction, split by inverse mass; a little slop keeps resting stacks calm.
-  const slop = 0.5;
-  const correction = Math.max(manifold.depth - slop, 0) / (invMassSum || 1) * 0.8;
-  if (!a.sleeping) {
-    a.x -= nx * correction * invMassA;
-    a.y -= ny * correction * invMassA;
-  }
-  if (!b.sleeping) {
-    b.x += nx * correction * invMassB;
-    b.y += ny * correction * invMassB;
+    return { min: min, max: max };
   }
 
-  if (closing >= 0 || invMassSum === 0) return closing;
-
-  // Normal impulse with restitution.
-  const raX = px - a.x;
-  const raY = py - a.y;
-  const rbX = px - b.x;
-  const rbY = py - b.y;
-  const raCrossN = raX * ny - raY * nx;
-  const rbCrossN = rbX * ny - rbY * nx;
-  const kn = invMassSum + invInertiaA * raCrossN * raCrossN + invInertiaB * rbCrossN * rbCrossN;
-  const jn = (-(closing) * (1 + restitution)) / kn;
-  applyImpulse(a, -jn * nx, -jn * ny, px, py);
-  applyImpulse(b, jn * nx, jn * ny, px, py);
-
-  // Friction impulse, capped by the normal impulse.
-  const [avx2, avy2] = velocityAt(a, px, py);
-  const [bvx2, bvy2] = velocityAt(b, px, py);
-  const rvx2 = bvx2 - avx2;
-  const rvy2 = bvy2 - avy2;
-  let tx = -ny;
-  let ty = nx;
-  const vt = rvx2 * tx + rvy2 * ty;
-  const raCrossT = raX * ty - raY * tx;
-  const rbCrossT = rbX * ty - rbY * tx;
-  const kt = invMassSum + invInertiaA * raCrossT * raCrossT + invInertiaB * rbCrossT * rbCrossT;
-  let jt = -vt / kt;
-  jt = Math.max(-jn * friction, Math.min(jn * friction, jt));
-  applyImpulse(a, -jt * tx, -jt * ty, px, py);
-  applyImpulse(b, jt * tx, jt * ty, px, py);
-  void iterations;
-  return closing;
-}
-
-/** Resolve a body against a static collider. Returns the closing speed. */
-export function resolveStatic(body, manifold) {
-  const { nx, ny, px, py } = manifold;
-  const [vx, vy] = velocityAt(body, px, py);
-  const closing = vx * nx + vy * ny;
-  const correction = Math.max(manifold.depth - 0.5, 0);
-  body.x += nx * correction;
-  body.y += ny * correction;
-  if (closing >= 0) return closing;
-  const restitution = closing < -RESTITUTION_SLOP ? body.material.restitution : 0;
-  const rx = px - body.x;
-  const ry = py - body.y;
-  const rCrossN = rx * ny - ry * nx;
-  const kn = body.invMass + body.invInertia * rCrossN * rCrossN;
-  const jn = (-closing * (1 + restitution)) / kn;
-  applyImpulse(body, jn * nx, jn * ny, px, py);
-  // Friction against the static surface.
-  const [vx2, vy2] = velocityAt(body, px, py);
-  const tx = -ny;
-  const ty = nx;
-  const vt = vx2 * tx + vy2 * ty;
-  const rCrossT = rx * ty - ry * tx;
-  const kt = body.invMass + body.invInertia * rCrossT * rCrossT;
-  let jt = -vt / kt;
-  const maxFriction = jn * body.material.friction;
-  jt = Math.max(-maxFriction, Math.min(maxFriction, jt));
-  applyImpulse(body, jt * tx, jt * ty, px, py);
-  return closing;
-}
-
-function bodySpeed(body) {
-  return Math.hypot(body.vx, body.vy) + Math.abs(body.angularVel) * 24;
-}
-
-/** Gravity, damping and integration for one body. Buoyant bodies rise. */
-export function integrateBody(body, dt) {
-  if (body.sleeping) return;
-  if (body.material.buoyant) {
-    body.vy -= GRAVITY * 0.55 * dt;
-    body.vy = Math.max(body.vy, -260);
-  } else {
-    body.vy += GRAVITY * dt;
-  }
-  // Mild air drag keeps speeds sane and stacks calm.
-  body.vx *= 0.999;
-  body.vy *= 0.999;
-  body.angularVel *= 0.98;
-  body.x += body.vx * dt;
-  body.y += body.vy * dt;
-  body.angle += body.angularVel * dt;
-  if (body.angle > Math.PI) body.angle -= Math.PI * 2;
-  if (body.angle < -Math.PI) body.angle += Math.PI * 2;
-}
-
-/** Update sleep state: slow bodies freeze; anything moving wakes back up. */
-export function updateSleep(body, dt) {
-  if (body.sleeping) return;
-  if (bodySpeed(body) < 14 && Math.abs(body.angularVel) < 0.12) {
-    body.sleepTimer += dt;
-    if (body.sleepTimer > 0.6) {
-      body.sleeping = true;
-      body.vx = 0;
-      body.vy = 0;
-      body.angularVel = 0;
+  function pointInPoly(p, poly, tol) {
+    for (var i = 0; i < poly.length; i++) {
+      var a = poly[i];
+      var b = poly[(i + 1) % poly.length];
+      var cross = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+      if (cross < -tol) return false;
     }
-  } else {
-    body.sleepTimer = 0;
+    return true;
   }
-}
 
-export function wakeBody(body) {
-  body.sleeping = false;
-  body.sleepTimer = 0;
-}
+  // SAT overlap test. Returns { normal (a -> b), depth, points, e, mu } or null.
+  function collide(a, b) {
+    var A = corners(a);
+    var B = corners(b);
+    var bestDepth = Infinity;
+    var bestNx = 0;
+    var bestNy = 0;
 
-/** Cheap broad-phase: bounding circles must overlap before SAT runs. */
-function mayCollide(a, b) {
-  const ra = Math.hypot(a.width, a.height) / 2;
-  const rb = Math.hypot(b.width, b.height) / 2;
-  const dx = b.x - a.x;
-  const dy = b.y - a.y;
-  return dx * dx + dy * dy < (ra + rb) * (ra + rb);
-}
-
-/**
- * One physics step over all bodies. Returns impact events: { body, speed, kind }
- * where kind is 'body' or 'static', for breaking, explosions and sounds.
- *
- * The step is split into SUBSTEPS substeps, each with the full solver: halving the
- * gravity added per solve is what lets a tall stack settle instead of sinking.
- * Each solver pass resolves the static colliders (ground, walls, ceiling) first and
- * then the body pairs ordered bottom-up, so the ground's support propagates through
- * a whole stack in one pass instead of one block per pass.
- */
-export function stepPhysics(bodies, dt, iterations, onImpact) {
-  const statics = staticColliders();
-  const subDt = dt / SUBSTEPS;
-  for (let sub = 0; sub < SUBSTEPS; sub += 1) {
-    for (const body of bodies) {
-      if (!body.dead) integrateBody(body, subDt);
+    var polys = [A, B];
+    for (var pi = 0; pi < 2; pi++) {
+      var poly = polys[pi];
+      for (var i = 0; i < 4; i++) {
+        var p1 = poly[i];
+        var p2 = poly[(i + 1) % 4];
+        var nx = -(p2.y - p1.y);
+        var ny = p2.x - p1.x;
+        var l = len(nx, ny);
+        if (l < EPS) continue;
+        nx /= l;
+        ny /= l;
+        var pa = project(A, nx, ny);
+        var pb = project(B, nx, ny);
+        var overlap = Math.min(pa.max, pb.max) - Math.max(pa.min, pb.min);
+        if (overlap <= 0) return null;
+        if (overlap < bestDepth) {
+          bestDepth = overlap;
+          bestNx = nx;
+          bestNy = ny;
+        }
+      }
     }
-    for (let pass = 0; pass < iterations; pass += 1) {
-      for (let i = 0; i < bodies.length; i += 1) {
-        const a = bodies[i];
-        if (a.dead) continue;
-        for (let s = 0; s < statics.length; s += 1) {
-          const manifold = collideStatic(a, statics[s]);
-          if (manifold === null) continue;
-          const closing = resolveStatic(a, manifold);
-          const impact = -closing;
-          if (pass === 0 && impact > 120 && onImpact) {
-            onImpact({ body: a, other: null, speed: impact, kind: 'static' });
+
+    // Point the normal from a toward b.
+    if ((b.pos.x - a.pos.x) * bestNx + (b.pos.y - a.pos.y) * bestNy < 0) {
+      bestNx = -bestNx;
+      bestNy = -bestNy;
+    }
+
+    var points = [];
+    var push = function (p) {
+      for (var j = 0; j < points.length; j++) {
+        var dx = p.x - points[j].x;
+        var dy = p.y - points[j].y;
+        if (dx * dx + dy * dy < 0.0006) return;
+      }
+      points.push({ x: p.x, y: p.y });
+    };
+
+    for (var ai = 0; ai < 4; ai++) if (pointInPoly(A[ai], B, 0.012)) push(A[ai]);
+    for (var bi = 0; bi < 4; bi++) if (pointInPoly(B[bi], A, 0.012)) push(B[bi]);
+
+    if (!points.length) {
+      var bestD = Infinity;
+      var bp = null;
+      for (var x = 0; x < 4; x++) {
+        for (var y = 0; y < 4; y++) {
+          var dx2 = A[x].x - B[y].x;
+          var dy2 = A[x].y - B[y].y;
+          var d2 = dx2 * dx2 + dy2 * dy2;
+          if (d2 < bestD) {
+            bestD = d2;
+            bp = { x: (A[x].x + B[y].x) / 2, y: (A[x].y + B[y].y) / 2 };
           }
         }
       }
-      // Collect the pair contacts, then resolve them bottom-up.
-      const contacts = [];
-      for (let i = 0; i < bodies.length; i += 1) {
-        const a = bodies[i];
-        if (a.dead) continue;
-        for (let j = i + 1; j < bodies.length; j += 1) {
-          const b = bodies[j];
-          if (b.dead || !mayCollide(a, b)) continue;
-          const manifold = satCollide(a, b);
-          if (manifold === null) continue;
-          contacts.push({ a, b, manifold });
-        }
-      }
-      contacts.sort((p, q) => Math.max(q.a.y, q.b.y) - Math.max(p.a.y, p.b.y));
-      for (const contact of contacts) {
-        const closing = resolvePair(contact.a, contact.b, contact.manifold, iterations);
-        const impact = -closing;
-        if (pass === 0 && impact > 120 && onImpact) {
-          if (contact.a.sleeping && impact > 200) wakeBody(contact.a);
-          if (contact.b.sleeping && impact > 200) wakeBody(contact.b);
-          onImpact({ body: contact.a, other: contact.b, speed: impact, kind: 'body' });
-          onImpact({ body: contact.b, other: contact.a, speed: impact, kind: 'body' });
-        }
-      }
+      if (bp) points.push(bp);
     }
-    for (const body of bodies) {
-      if (!body.dead) updateSleep(body, subDt);
+
+    var e = Math.min(a.restitution, b.restitution);
+    var mu = Math.sqrt(a.friction * b.friction);
+
+    return {
+      a: a,
+      b: b,
+      nx: bestNx,
+      ny: bestNy,
+      depth: bestDepth,
+      points: points,
+      e: e,
+      mu: mu,
+      impactSpeed: 0
+    };
+  }
+
+  function invMassOf(body) { return body.static || body.sleeping ? 0 : body.invMass; }
+  function invInertiaOf(body) { return body.static || body.sleeping ? 0 : body.invInertia; }
+
+  function applyImpulse(body, jx, jy, px, py) {
+    if (body.static || body.sleeping) return;
+    body.vel.x += jx * body.invMass;
+    body.vel.y += jy * body.invMass;
+    var rx = px - body.pos.x;
+    var ry = py - body.pos.y;
+    body.angVel += (rx * jy - ry * jx) * body.invInertia;
+  }
+
+  function solveVelocity(contact) {
+    var a = contact.a;
+    var b = contact.b;
+    var nx = contact.nx;
+    var ny = contact.ny;
+    var ia = invMassOf(a);
+    var ib = invMassOf(b);
+    var iia = invInertiaOf(a);
+    var iib = invInertiaOf(b);
+    if (ia + ib < EPS) return;
+
+    for (var k = 0; k < contact.points.length; k++) {
+      var p = contact.points[k];
+      var rax = p.x - a.pos.x;
+      var ray = p.y - a.pos.y;
+      var rbx = p.x - b.pos.x;
+      var rby = p.y - b.pos.y;
+      var rvx = b.vel.x - b.angVel * rby - (a.vel.x - a.angVel * ray);
+      var rvy = b.vel.y + b.angVel * rbx - (a.vel.y + a.angVel * rax);
+      var vn = rvx * nx + rvy * ny;
+      if (vn > 0.02) continue;
+      if (-vn > contact.impactSpeed) contact.impactSpeed = -vn;
+
+      var raCrossN = rax * ny - ray * nx;
+      var rbCrossN = rbx * ny - rby * nx;
+      var denom = ia + ib + raCrossN * raCrossN * iia + rbCrossN * rbCrossN * iib;
+      if (denom < EPS) continue;
+
+      var e = -vn > 1.1 ? contact.e : 0;
+      var jn = (-(1 + e) * vn) / denom;
+      jn = Math.max(0, jn);
+      if (jn <= 0) continue;
+      contact.normalImpulse += jn;
+
+      applyImpulse(a, -nx * jn, -ny * jn, p.x, p.y);
+      applyImpulse(b, nx * jn, ny * jn, p.x, p.y);
+
+      // Friction along the tangent.
+      var tx = -ny;
+      var ty = nx;
+      var rv2x = b.vel.x - b.angVel * rby - (a.vel.x - a.angVel * ray);
+      var rv2y = b.vel.y + b.angVel * rbx - (a.vel.y + a.angVel * rax);
+      var vt = rv2x * tx + rv2y * ty;
+      var raCrossT = rax * ty - ray * tx;
+      var rbCrossT = rbx * ty - rby * tx;
+      var denomT = ia + ib + raCrossT * raCrossT * iia + rbCrossT * rbCrossT * iib;
+      if (denomT > EPS) {
+        var jt = -vt / denomT;
+        var maxF = contact.mu * contact.normalImpulse;
+        if (jt > maxF) jt = maxF;
+        if (jt < -maxF) jt = -maxF;
+        applyImpulse(a, -tx * jt, -ty * jt, p.x, p.y);
+        applyImpulse(b, tx * jt, ty * jt, p.x, p.y);
+      }
     }
   }
-}
+
+  function correctPosition(contact) {
+    var a = contact.a;
+    var b = contact.b;
+    var ia = a.static || a.sleeping ? 0 : a.invMass;
+    var ib = b.static || b.sleeping ? 0 : b.invMass;
+    var inv = ia + ib;
+    if (inv < EPS) return;
+    var magnitude = Math.max(contact.depth - 0.004, 0) * 0.55 / inv;
+    if (magnitude <= 0) return;
+    a.pos.x -= contact.nx * magnitude * ia;
+    a.pos.y -= contact.ny * magnitude * ia;
+    b.pos.x += contact.nx * magnitude * ib;
+    b.pos.y += contact.ny * magnitude * ib;
+  }
+
+  function wake(body) {
+    if (body.static) return;
+    body.sleeping = false;
+    body.sleepTimer = 0;
+  }
+
+  function speedSq(body) {
+    return body.vel.x * body.vel.x + body.vel.y * body.vel.y;
+  }
+
+  /**
+   * Advance the simulation by dt. Returns collision contacts found this step.
+   */
+  function step(bodies, dt, config) {
+    var gravity = config.gravity;
+    var iterations = config.iterations;
+    var maxSpeed = config.maxSpeed;
+    var i, j, body;
+
+    // Integrate forces.
+    for (i = 0; i < bodies.length; i++) {
+      body = bodies[i];
+      if (body.static || !body.alive) continue;
+      if (body.sleeping) {
+        body.vel.x = 0;
+        body.vel.y = 0;
+        body.angVel = 0;
+        continue;
+      }
+      body.vel.y += (body.buoyancy - gravity) * dt;
+      var damp = Math.max(0, 1 - body.linearDamping * dt);
+      body.vel.x *= damp;
+      body.vel.y *= damp;
+      body.angVel *= Math.max(0, 1 - body.angularDamping * dt);
+
+      if (body.buoyancy > 0) {
+        if (body.vel.y > body.maxRise) body.vel.y = body.maxRise;
+        body.vel.x *= Math.max(0, 1 - 2.2 * dt);
+      }
+
+      var sp = len(body.vel.x, body.vel.y);
+      if (sp > maxSpeed) {
+        body.vel.x = (body.vel.x / sp) * maxSpeed;
+        body.vel.y = (body.vel.y / sp) * maxSpeed;
+      }
+    }
+
+    // Broadphase + manifold generation.
+    var contacts = [];
+    for (i = 0; i < bodies.length; i++) {
+      var a = bodies[i];
+      if (!a.alive) continue;
+      var boxA = aabb(a);
+      for (j = i + 1; j < bodies.length; j++) {
+        var b = bodies[j];
+        if (!b.alive) continue;
+        if (a.static && b.static) continue;
+        if (a.sleeping && b.sleeping) continue;
+        var boxB = aabb(b);
+        if (boxA.maxX < boxB.minX || boxB.maxX < boxA.minX) continue;
+        if (boxA.maxY < boxB.minY || boxB.maxY < boxA.minY) continue;
+
+        var c = collide(a, b);
+        if (!c) continue;
+
+        // A moving body wakes a sleeper it actually hits.
+        if (a.sleeping && !b.sleeping && !b.static && speedSq(b) > 0.02) wake(a);
+        if (b.sleeping && !a.sleeping && !a.static && speedSq(a) > 0.02) wake(b);
+
+        c.normalImpulse = 0;
+        contacts.push(c);
+      }
+    }
+
+    // Velocity solve.
+    for (var it = 0; it < iterations; it++) {
+      for (i = 0; i < contacts.length; i++) solveVelocity(contacts[i]);
+    }
+
+    // Telemetry for material damage (only meaningful contacts).
+    for (i = 0; i < contacts.length; i++) {
+      var ct = contacts[i];
+      if (ct.impactSpeed > 0.35) {
+        if (ct.impactSpeed > ct.a.impactSpeed) ct.a.impactSpeed = ct.impactSpeed;
+        if (ct.impactSpeed > ct.b.impactSpeed) ct.b.impactSpeed = ct.impactSpeed;
+      }
+    }
+
+    // Positional correction (skip for sleeping to avoid waking stacks).
+    for (i = 0; i < contacts.length; i++) {
+      if (contacts[i].a.sleeping && contacts[i].b.sleeping) continue;
+      correctPosition(contacts[i]);
+    }
+
+    // Integrate positions.
+    for (i = 0; i < bodies.length; i++) {
+      body = bodies[i];
+      if (body.static || body.sleeping || !body.alive) continue;
+      body.pos.x += body.vel.x * dt;
+      body.pos.y += body.vel.y * dt;
+      body.angle += body.angVel * dt;
+    }
+
+    // Sleep management.
+    for (i = 0; i < bodies.length; i++) {
+      body = bodies[i];
+      if (body.static || !body.alive || body.sleeping) continue;
+      if (body.buoyancy > 0) continue;
+      if (speedSq(body) < 0.0045 && Math.abs(body.angVel) < 0.09) {
+        body.sleepTimer += dt;
+        if (body.sleepTimer > 0.55) {
+          body.sleeping = true;
+          body.vel.x = 0;
+          body.vel.y = 0;
+          body.angVel = 0;
+        }
+      } else {
+        body.sleepTimer = 0;
+      }
+    }
+
+    return contacts;
+  }
+
+  function makeBox(opts) {
+    return new Body(opts);
+  }
+
+  function topOf(body) {
+    var pts = corners(body);
+    var top = -Infinity;
+    for (var i = 0; i < 4; i++) if (pts[i].y > top) top = pts[i].y;
+    return top;
+  }
+
+  function bottomOf(body) {
+    var pts = corners(body);
+    var bottom = Infinity;
+    for (var i = 0; i < 4; i++) if (pts[i].y < bottom) bottom = pts[i].y;
+    return bottom;
+  }
+
+  function containsPoint(body, x, y) {
+    var pts = corners(body);
+    return pointInPoly({ x: x, y: y }, pts, 0.001);
+  }
+
+  GF.Physics = {
+    makeBox: makeBox,
+    step: step,
+    collide: collide,
+    corners: corners,
+    aabb: aabb,
+    topOf: topOf,
+    bottomOf: bottomOf,
+    containsPoint: containsPoint,
+    wake: wake,
+    clamp: clamp
+  };
+})();
